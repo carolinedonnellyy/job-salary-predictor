@@ -3,6 +3,7 @@ import pickle
 import json
 import numpy as np
 from openai import OpenAI
+from sentence_transformers import SentenceTransformer
 
 # ========== PAGE CONFIG ==========
 st.set_page_config(page_title="Job Salary Predictor", page_icon="💰", layout="centered")
@@ -14,13 +15,16 @@ st.markdown("Paste a job description and get an estimated salary range powered b
 @st.cache_resource
 def load_artifacts():
     model = pickle.load(open("model.pkl", "rb"))
+    pca = pickle.load(open("pca.pkl", "rb"))
     label_encoders = json.load(open("label_encoders.json"))
     valid_categories = json.load(open("valid_categories.json"))
     feature_names = json.load(open("feature_names.json"))
     defaults = json.load(open("defaults.json"))
-    return model, label_encoders, valid_categories, feature_names, defaults
+    embed_model = SentenceTransformer(defaults.get('embedding_model', 'all-MiniLM-L6-v2'))
+    return model, pca, label_encoders, valid_categories, feature_names, defaults, embed_model
 
-model, label_encoders, valid_categories, feature_names, defaults = load_artifacts()
+model, pca, label_encoders, valid_categories, feature_names, defaults, embed_model = load_artifacts()
+N_COMPONENTS = defaults.get('n_pca_components', 32)
 
 # ========== LLM FEATURE EXTRACTION ==========
 def extract_features_with_llm(job_text, api_key):
@@ -41,7 +45,7 @@ Return ONLY a JSON object with these exact keys:
 - "num_skills": Number of distinct skill categories mentioned (1-3)
 - "num_benefits": Number of benefits mentioned (0-12)
 - "employee_count": Estimated company employee count as integer. Use 150 if unknown.
-- "job_title_raw": The actual job title from the posting (for display)
+- "job_title_raw": The actual job title from the posting (for display and embedding)
 - "location_raw": The location from the posting (for display)
 - "company_name": The company name if mentioned (for display)
 - "key_factors": List of 3-5 short strings explaining what most affects salary for this role (e.g., "Senior-level position", "High-cost-of-living area", "In-demand tech skills")
@@ -61,7 +65,7 @@ Return ONLY valid JSON, no markdown or explanation."""
     return json.loads(response.choices[0].message.content)
 
 
-def encode_features(features):
+def encode_features(features, job_title_text=None):
     """Convert extracted features dict into model input array."""
     cat_cols = ['title_group', 'title_seniority', 'state_grouped', 'exp_level',
                 'formatted_work_type', 'industry_grouped', 'primary_skill_grouped']
@@ -75,20 +79,30 @@ def encode_features(features):
         else:
             encoded.append(mapping.get('Other', 0))
 
+    # Numeric features
     encoded.append(int(features.get('company_size', 0)))
     encoded.append(int(features.get('is_remote', 0)))
     encoded.append(int(features.get('num_skills', 1)))
     encoded.append(int(features.get('num_benefits', 0)))
     encoded.append(float(features.get('employee_count', defaults['median_employee_count'])))
 
+    # Title embedding
+    title_text = job_title_text or features.get('job_title_raw', 'Unknown')
+    title_embedding = embed_model.encode([title_text])
+    title_pca = pca.transform(title_embedding)[0]
+    encoded.extend(title_pca.tolist())
+
     return np.array([encoded])
 
 
-def predict_salary(features):
+def predict_salary(features, job_title_text=None):
     """Run model prediction and return salary estimate."""
-    X = encode_features(features)
+    X = encode_features(features, job_title_text)
     log_pred = model.predict(X)[0]
     mid_salary = np.expm1(log_pred)
+
+    # Adjust for inflation (~4%/year, data is from 2023-2024 avg)
+    mid_salary = mid_salary * 1.08
 
     # Create a range (±15%)
     low = mid_salary * 0.85
@@ -106,16 +120,17 @@ with st.sidebar:
     st.markdown("""
     1. Paste a job description
     2. GPT-4o-mini extracts structured features
-    3. ML model predicts salary
-    4. You get an estimate + explanation
+    3. Job title is embedded using sentence-transformers
+    4. ML model predicts salary from features + embedding
+    5. You get an estimate + explanation
     """)
     st.markdown("---")
     st.markdown("**Model Info:**")
     st.markdown("""
     - Trained on 29K LinkedIn job postings (2023-2024)
-    - HistGradientBoosting regressor
-    - MAE: ~$25,000 | R²: 0.50
-    - Features: title, seniority, location, industry, experience level, company size
+    - HistGradientBoosting regressor with title embeddings
+    - Inflation-adjusted to current dollars
+    - Features: title embedding (32-dim PCA), title category, seniority, location, industry, experience level, company size
     """)
 
 # ========== MAIN INPUT ==========
@@ -128,9 +143,10 @@ job_text = st.text_area(
 
 # ========== OR: MANUAL INPUT ==========
 with st.expander("Or enter details manually (no API key needed)"):
+    manual_title_text = st.text_input("Job Title (free text)", placeholder="e.g., Senior Software Engineer")
     col1, col2 = st.columns(2)
     with col1:
-        manual_title = st.selectbox("Job Role", sorted(valid_categories['title_group']))
+        manual_title = st.selectbox("Job Role Category", sorted(valid_categories['title_group']))
         manual_seniority = st.selectbox("Seniority", valid_categories['title_seniority'])
         manual_state = st.selectbox("State", sorted(valid_categories['state_grouped']))
         manual_exp = st.selectbox("Experience Level", valid_categories['exp_level'])
@@ -158,13 +174,13 @@ if predict_btn and job_text:
                 st.stop()
 
         with st.spinner("Running salary prediction..."):
-            mid, low, high = predict_salary(features)
+            job_title = features.get('job_title_raw', 'Unknown')
+            mid, low, high = predict_salary(features, job_title_text=job_title)
 
         # ========== RESULTS ==========
         st.markdown("---")
         st.markdown("## 📊 Salary Estimate")
 
-        # Big number
         col1, col2, col3 = st.columns(3)
         with col1:
             st.metric("Low Estimate", f"${low:,.0f}")
@@ -197,11 +213,12 @@ if predict_btn and job_text:
         for f in factors:
             st.markdown(f"- {f}")
 
-        # Disclaimer
         st.markdown("---")
-        st.caption("⚠️ This is an estimate based on 2023-2024 LinkedIn job posting data. Actual salaries may vary based on factors not captured in the model.")
+        st.caption("⚠️ Estimate based on 2023-2024 LinkedIn data, adjusted for inflation. Actual salaries may vary.")
 
 elif manual_predict:
+    title_text = manual_title_text if manual_title_text.strip() else manual_title
+
     features = {
         'title_group': manual_title,
         'title_seniority': manual_seniority,
@@ -217,7 +234,7 @@ elif manual_predict:
         'employee_count': defaults['median_employee_count'],
     }
 
-    mid, low, high = predict_salary(features)
+    mid, low, high = predict_salary(features, job_title_text=title_text)
 
     st.markdown("---")
     st.markdown("## 📊 Salary Estimate")
